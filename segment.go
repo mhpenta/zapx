@@ -164,7 +164,7 @@ type SegmentBase struct {
 }
 
 func (sb *SegmentBase) Size() int {
-	return int(sb.size)
+	return int(sb.size) + decodedDocValues.size(sb)
 }
 
 func (sb *SegmentBase) updateSize() {
@@ -202,6 +202,7 @@ func (sb *SegmentBase) updateSize() {
 func (sb *SegmentBase) AddRef()             {}
 func (sb *SegmentBase) DecRef() (err error) { return nil }
 func (sb *SegmentBase) Close() (err error) {
+	decodedDocValues.release(sb)
 	sb.invIndexCache.Clear()
 	sb.vecIndexCache.Clear()
 	sb.trainedIndexCache.Clear()
@@ -714,6 +715,7 @@ func (s *Segment) Close() (err error) {
 }
 
 func (s *Segment) closeActual() (err error) {
+	decodedDocValues.release(&s.SegmentBase)
 	// clear contents from all caches before un-mmapping
 	s.invIndexCache.Clear()
 	s.vecIndexCache.Clear()

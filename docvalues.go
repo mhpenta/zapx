@@ -75,6 +75,7 @@ type docValueReader struct {
 	curChunkHeader []MetaData // Only populated when chunking is enabled
 	curChunkData   []byte     // compressed data cache
 	uncompressed   []byte     // temp buf for snappy decompression
+	sharedChunk    []byte     // immutable decoded data for the current chunk
 
 	bytesRead uint64
 }
@@ -99,6 +100,7 @@ func (di *docValueReader) cloneInto(rv *docValueReader) *docValueReader {
 	rv.dvDataLoc = di.dvDataLoc
 	rv.curChunkHeader = rv.curChunkHeader[:0]
 	rv.curChunkData = nil
+	rv.sharedChunk = nil
 	rv.uncompressed = rv.uncompressed[:0]
 
 	return rv
@@ -165,6 +167,7 @@ func (d *docValueReader) incrementBytesRead(val uint64) {
 }
 
 func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error {
+	di.sharedChunk = nil
 	// advance to the chunk where the docValues
 	// reside for the given docNum
 	destChunkDataLoc, curChunkEnd := di.dvDataLoc, di.dvDataLoc
@@ -272,7 +275,7 @@ func (di *docValueReader) iterateAllDocValues(s *SegmentBase, visitor docNumTerm
 	return nil
 }
 
-func (di *docValueReader) visitDocValues(docNum uint64,
+func (di *docValueReader) visitDocValues(sb *SegmentBase, docNum uint64,
 	visitor index.DocValueVisitor) error {
 
 	var start, end uint64
@@ -288,26 +291,40 @@ func (di *docValueReader) visitDocValues(docNum uint64,
 		}
 	}
 
-	var uncompressed []byte
-	var err error
-	// use the uncompressed copy if available
-	if len(di.uncompressed) > 0 {
-		uncompressed = di.uncompressed
-	} else {
+	// A second visit to the same chunk indicates that the reader may be scanning.
+	// Give it a reusable private buffer instead of copying individual documents.
+	if di.sharedChunk != nil {
+		di.uncompressed = append(di.uncompressed[:0], di.sharedChunk...)
+		di.sharedChunk = nil
+	}
+	if len(di.uncompressed) == 0 {
 		if di.indexOptions.SkipDVCompression() {
-			uncompressed = di.curChunkData
+			di.uncompressed = di.curChunkData
 		} else {
-			// uncompress the already loaded data
-			uncompressed, err = snappy.Decode(di.uncompressed[:cap(di.uncompressed)], di.curChunkData)
-			if err != nil {
-				return err
+			var err error
+			// Once the reader owns a chunk buffer, reuse it across subsequent chunks.
+			if cap(di.uncompressed) == 0 && !di.indexOptions.SkipDVChunking() && sb.fileReader.processor == nil {
+				di.sharedChunk, err = decodedDocValues.get(sb, di.dvDataLoc, di.curChunkNum, di.curChunkData)
+				if err != nil {
+					return err
+				}
+			}
+			if di.sharedChunk == nil {
+				di.uncompressed, err = snappy.Decode(di.uncompressed[:cap(di.uncompressed)], di.curChunkData)
+				if err != nil {
+					return err
+				}
 			}
 		}
-		di.uncompressed = uncompressed
 	}
 
-	// pick the terms for the given docNum
-	uncompressed = uncompressed[start:end]
+	var uncompressed []byte
+	if di.sharedChunk != nil {
+		// Visitors can modify the terms they receive. Copy only this document.
+		uncompressed = bytes.Clone(di.sharedChunk[start:end])
+	} else {
+		uncompressed = di.uncompressed[start:end]
+	}
 	for {
 		i := bytes.IndexByte(uncompressed, index.DocValueTermSeparator)
 		if i < 0 {
@@ -395,7 +412,7 @@ func (sb *SegmentBase) VisitDocValues(localDocNum uint64, fields []string,
 				dvs.ResetBytesRead(0)
 			}
 
-			_ = dvr.visitDocValues(localDocNum, visitor)
+			_ = dvr.visitDocValues(sb, localDocNum, visitor)
 		}
 	}
 	return dvs, nil

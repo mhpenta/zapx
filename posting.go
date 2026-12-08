@@ -650,6 +650,20 @@ func (i *PostingsIterator) nextDocNumAtOrAfter(atOrAfter uint64) (uint64, bool, 
 	// when allN becomes >= to here, then allN is in the same chunk as nChunk.
 	allNReachesNChunk := nChunk * uint32(i.postings.chunkSize)
 
+	// Earlier chunks have their own payload decoders. Seek the full bitmap
+	// to the first posting whose payload we may still need to consume.
+	seek := allNReachesNChunk
+	if !i.includeFreqNorm {
+		seek = n
+	}
+	if allN < seek {
+		i.all.AdvanceIfNeeded(seek)
+		if !i.all.HasNext() {
+			return 0, false, nil
+		}
+		allN = i.all.Next()
+	}
+
 	// n is the next actual hit (excluding some postings), and
 	// allN is the next hit in the full postings, and
 	// if they don't match, move 'all' forwards until they do

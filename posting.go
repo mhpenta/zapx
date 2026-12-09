@@ -650,6 +650,20 @@ func (i *PostingsIterator) nextDocNumAtOrAfter(atOrAfter uint64) (uint64, bool, 
 	// when allN becomes >= to here, then allN is in the same chunk as nChunk.
 	allNReachesNChunk := nChunk * uint32(i.postings.chunkSize)
 
+	// Earlier chunks have their own payload decoders. Seek the full bitmap
+	// to the first posting whose payload we may still need to consume.
+	seek := allNReachesNChunk
+	if !i.includeFreqNorm {
+		seek = n
+	}
+	if allN < seek {
+		i.all.AdvanceIfNeeded(seek)
+		if !i.all.HasNext() {
+			return 0, false, nil
+		}
+		allN = i.all.Next()
+	}
+
 	// n is the next actual hit (excluding some postings), and
 	// allN is the next hit in the full postings, and
 	// if they don't match, move 'all' forwards until they do
@@ -752,13 +766,24 @@ func (i *PostingsIterator) nextDocNumAtOrAfterClean(
 	// freq-norm's needed, so maintain freq-norm chunk reader
 	sameChunkNexts := 0 // # of times we called Next() in the same chunk
 	n := i.Actual.Next()
-	nChunk := n / uint32(i.postings.chunkSize)
+	chunkSize := uint32(i.postings.chunkSize)
+	if atOrAfter >= uint64(n)+uint64(chunkSize) && atOrAfter <= math.MaxUint32 {
+		// Earlier chunks have independent payload streams. Count skipped
+		// postings only within the chunk that can contain the target.
+		chunkStart := uint32(atOrAfter) / chunkSize * chunkSize
+		i.Actual.AdvanceIfNeeded(chunkStart)
+		if !i.Actual.HasNext() {
+			return 0, false, nil
+		}
+		n = i.Actual.Next()
+	}
+	nChunk := n / chunkSize
 
 	for uint64(n) < atOrAfter && i.Actual.HasNext() {
 		n = i.Actual.Next()
 
 		nChunkPrev := nChunk
-		nChunk = n / uint32(i.postings.chunkSize)
+		nChunk = n / chunkSize
 
 		if nChunk != nChunkPrev {
 			sameChunkNexts = 0

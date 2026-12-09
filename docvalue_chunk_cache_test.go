@@ -19,6 +19,7 @@ import (
 	"hash/maphash"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/golang/snappy"
 )
@@ -60,8 +61,73 @@ func TestDocValueChunkCache(t *testing.T) {
 	for n := range 512 {
 		get(a, 10, uint64(n), "value")
 	}
-	if size := c.size(a); size > len(c.slots)*len("value") {
+	if size := c.size(a); size > docValueCacheSlots*len("value") {
 		t.Fatalf("cache budget exceeded: %d", size)
+	}
+}
+
+func TestDocValueChunkCacheCollisions(t *testing.T) {
+	c := &docValueChunkCache{seed: maphash.MakeSeed()}
+	seg := &SegmentBase{}
+	var chunks []uint64
+	for chunk := uint64(0); len(chunks) < docValueCacheWays+1; chunk++ {
+		key := docValueChunkKey{weak.Make(seg), 1, chunk}
+		if maphash.Comparable(c.seed, key)%uint64(len(c.sets)) == 0 {
+			chunks = append(chunks, chunk)
+		}
+	}
+	src := snappy.Encode(nil, []byte("immutable"))
+	get := func(chunk uint64) *byte {
+		t.Helper()
+		data, err := c.get(seg, 1, chunk, src)
+		if err != nil || string(data) != "immutable" {
+			t.Fatalf("chunk %d: data %q, error %v", chunk, data, err)
+		}
+		return &data[0]
+	}
+	var cached [docValueCacheWays]*byte
+	for i := range cached {
+		cached[i] = get(chunks[i])
+	}
+	for i := range cached {
+		if get(chunks[i]) != cached[i] {
+			t.Fatalf("premature eviction of chunk %d", chunks[i])
+		}
+	}
+	get(chunks[len(cached)])
+	for i := 1; i < len(cached); i++ {
+		if get(chunks[i]) != cached[i] {
+			t.Fatalf("evicted a newer chunk %d", chunks[i])
+		}
+	}
+	if get(chunks[0]) == cached[0] {
+		t.Fatal("oldest chunk should have been evicted")
+	}
+}
+
+func TestDocValueChunkCacheConcurrentMiss(t *testing.T) {
+	c := &docValueChunkCache{seed: maphash.MakeSeed()}
+	seg := &SegmentBase{}
+	src := snappy.Encode(nil, bytes.Repeat([]byte("x"), maxCachedDocValueBytes))
+	start := make(chan struct{})
+	var results [16][]byte
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() {
+			<-start
+			data, err := c.get(seg, 1, 0, src)
+			if err != nil {
+				t.Error(err)
+			}
+			results[i] = data
+		})
+	}
+	close(start)
+	wg.Wait()
+	for _, data := range results {
+		if len(data) != maxCachedDocValueBytes || len(results[0]) == 0 || &data[0] != &results[0][0] {
+			t.Fatal("concurrent readers should share the decoded chunk")
+		}
 	}
 }
 

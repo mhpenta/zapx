@@ -29,7 +29,7 @@ func TestDocValueChunkCache(t *testing.T) {
 	a, b := &SegmentBase{}, &SegmentBase{}
 	get := func(s *SegmentBase, field, chunk uint64, value string) []byte {
 		t.Helper()
-		got, err := c.get(s, field, chunk, snappy.Encode(nil, []byte(value)))
+		got, err := c.get(s, field, chunk, snappy.Encode(nil, []byte(value)), true)
 		if err != nil || string(got) != value {
 			t.Fatalf("get = %q, %v, want %q", got, err, value)
 		}
@@ -49,12 +49,12 @@ func TestDocValueChunkCache(t *testing.T) {
 		t.Fatal("release did not isolate segment ownership")
 	}
 	for _, bad := range [][]byte{{0xff}, {5, 0xff}} {
-		if _, err := c.get(a, 1, 2, bad); err == nil || c.size(a) != 0 {
+		if _, err := c.get(a, 1, 2, bad, true); err == nil || c.size(a) != 0 {
 			t.Fatal("invalid input should fail without populating the cache")
 		}
 	}
 	big := bytes.Repeat([]byte("x"), maxCachedDocValueBytes+1)
-	if got, err := c.get(a, 1, 2, snappy.Encode(nil, big)); err != nil || got != nil || c.size(a) != 0 {
+	if got, err := c.get(a, 1, 2, snappy.Encode(nil, big), true); err != nil || got != nil || c.size(a) != 0 {
 		t.Fatal("oversized chunk should use the reader's buffer")
 	}
 
@@ -79,7 +79,7 @@ func TestDocValueChunkCacheCollisions(t *testing.T) {
 	src := snappy.Encode(nil, []byte("immutable"))
 	get := func(chunk uint64) *byte {
 		t.Helper()
-		data, err := c.get(seg, 1, chunk, src)
+		data, err := c.get(seg, 1, chunk, src, true)
 		if err != nil || string(data) != "immutable" {
 			t.Fatalf("chunk %d: data %q, error %v", chunk, data, err)
 		}
@@ -115,7 +115,7 @@ func TestDocValueChunkCacheConcurrentMiss(t *testing.T) {
 	for i := range results {
 		wg.Go(func() {
 			<-start
-			data, err := c.get(seg, 1, 0, src)
+			data, err := c.get(seg, 1, 0, src, true)
 			if err != nil {
 				t.Error(err)
 			}

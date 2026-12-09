@@ -66,11 +66,11 @@ func (s *docValueChunkSet) lookup(key docValueChunkKey) []byte {
 }
 
 // get returns an immutable decoded chunk, or nil when the reader should use
-// its private buffer. Single-document and custom-processed data bypass this cache.
-func (c *docValueChunkCache) get(sb *SegmentBase, field, chunk uint64, src []byte) ([]byte, error) {
+// its private buffer. With fillOnMiss disabled, only already-cached chunks are returned.
+func (c *docValueChunkCache) get(sb *SegmentBase, field, chunk uint64, src []byte, fillOnMiss bool) ([]byte, error) {
 	key := docValueChunkKey{weak.Make(sb), field, chunk}
 	set := &c.sets[maphash.Comparable(c.seed, key)%uint64(len(c.sets))]
-	if data := set.lookup(key); data != nil {
+	if data := set.lookup(key); data != nil || !fillOnMiss {
 		return data, nil
 	}
 

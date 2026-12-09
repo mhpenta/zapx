@@ -30,7 +30,7 @@ func BenchmarkDecodedCacheWorkload(b *testing.B) {
 			c := &docValueChunkCache{seed: maphash.MakeSeed()}
 			owner := &SegmentBase{}
 			for k := uint64(0); k < min(tc.keys, 128); k++ {
-				if data, err := c.get(owner, 1, k, src); err != nil || !bytes.Equal(data, raw) {
+				if data, err := c.get(owner, 1, k, src, true); err != nil || !bytes.Equal(data, raw) {
 					b.Fatal("bad warmup")
 				}
 			}
@@ -46,7 +46,7 @@ func BenchmarkDecodedCacheWorkload(b *testing.B) {
 				}
 				for pb.Next() {
 					k++
-					data, err := c.get(owner, 1, namespace|(k%tc.keys), src)
+					data, err := c.get(owner, 1, namespace|(k%tc.keys), src, true)
 					if err != nil || len(data) != len(raw) {
 						b.Errorf("decode length %d, error %v", len(data), err)
 						return

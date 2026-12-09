@@ -27,6 +27,10 @@ import (
 	"github.com/golang/snappy"
 )
 
+// Charge at least this much for each reread so a long scan switches to a
+// reusable buffer even when its values are tiny.
+const minSharedDocCopyCost = maxCachedDocValueBytes / 32
+
 var reflectStaticSizedocValueReader int
 
 func init() {
@@ -76,6 +80,7 @@ type docValueReader struct {
 	curChunkData   []byte     // compressed data cache
 	uncompressed   []byte     // temp buf for snappy decompression
 	sharedChunk    []byte     // immutable decoded data for the current chunk
+	sharedCopyCost int        // accumulated cost of repeated visits to shared chunks
 
 	bytesRead uint64
 }
@@ -101,6 +106,7 @@ func (di *docValueReader) cloneInto(rv *docValueReader) *docValueReader {
 	rv.curChunkHeader = rv.curChunkHeader[:0]
 	rv.curChunkData = nil
 	rv.sharedChunk = nil
+	rv.sharedCopyCost = 0
 	rv.uncompressed = rv.uncompressed[:0]
 
 	return rv
@@ -291,20 +297,26 @@ func (di *docValueReader) visitDocValues(sb *SegmentBase, docNum uint64,
 		}
 	}
 
-	// A second visit to the same chunk indicates that the reader may be scanning.
-	// Give it a reusable private buffer instead of copying individual documents.
+	// Sparse rereads copy only the document. Once their cumulative cost
+	// reaches a whole chunk, switch to a reusable private buffer.
 	if di.sharedChunk != nil {
-		di.uncompressed = append(di.uncompressed[:0], di.sharedChunk...)
-		di.sharedChunk = nil
+		di.sharedCopyCost += max(int(end-start), minSharedDocCopyCost)
+		if di.sharedCopyCost >= len(di.sharedChunk) {
+			di.uncompressed = append(di.uncompressed[:0], di.sharedChunk...)
+			di.sharedChunk = nil
+		}
 	}
-	if len(di.uncompressed) == 0 {
+	if di.sharedChunk == nil && len(di.uncompressed) == 0 {
 		if di.indexOptions.SkipDVCompression() {
 			di.uncompressed = di.curChunkData
 		} else {
 			var err error
 			// Once the reader owns a chunk buffer, reuse it across subsequent chunks.
 			if cap(di.uncompressed) == 0 && !di.indexOptions.SkipDVChunking() && sb.fileReader.processor == nil {
-				di.sharedChunk, err = decodedDocValues.get(sb, di.dvDataLoc, di.curChunkNum, di.curChunkData)
+				// After a reread, use a warm chunk if available. Decode a
+				// cold one privately so a scan can reuse the same allocation.
+				di.sharedChunk, err = decodedDocValues.get(sb, di.dvDataLoc, di.curChunkNum,
+					di.curChunkData, di.sharedCopyCost == 0)
 				if err != nil {
 					return err
 				}

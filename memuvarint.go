@@ -78,18 +78,122 @@ func (r *memUvarintReader) ReadUvarint() (uint64, error) {
 
 // SkipUvarint skips ahead one encoded uint64.
 func (r *memUvarintReader) SkipUvarint() {
-	for {
-		if r.C >= len(r.S) {
-			return
-		}
-
-		b := r.S[r.C]
-		r.C++
-
+	s := r.S
+	c := r.C
+	n := len(s)
+	for c < n {
+		b := s[c]
+		c++
 		if b < 0x80 {
+			r.C = c
 			return
 		}
 	}
+	r.C = c
+}
+
+// skipFreqNorm skips count encoded (freqHasLocs [, normBits]) entries without
+// decoding values or touching locations.
+func (r *memUvarintReader) skipFreqNorm(count uint64) {
+	s := r.S
+	c := r.C
+	n := len(s)
+	for count > 0 && c < n {
+		b := s[c]
+		c++
+		var nonzeroFreq bool
+		if b < 0x80 {
+			nonzeroFreq = (b >> 1) != 0
+		} else {
+			nonzeroFreq = (b & 0x7e) != 0
+			for c < n {
+				b = s[c]
+				c++
+				if b != 0 {
+					nonzeroFreq = true
+				}
+				if b < 0x80 {
+					break
+				}
+			}
+		}
+		if nonzeroFreq {
+			for c < n {
+				b = s[c]
+				c++
+				if b < 0x80 {
+					break
+				}
+			}
+		}
+		count--
+	}
+	r.C = c
+}
+
+// skipFreqNormAndLocs skips count encoded entries in both r (freq/norm stream)
+// and locR (location byte-length-prefixed stream).
+func (r *memUvarintReader) skipFreqNormAndLocs(locR *memUvarintReader, count uint64) error {
+	s := r.S
+	c := r.C
+	n := len(s)
+	ls := locR.S
+	lc := locR.C
+	ln := len(ls)
+	for count > 0 && c < n {
+		b := s[c]
+		c++
+		hasLocs := (b & 0x01) != 0
+		var nonzeroFreq bool
+		if b < 0x80 {
+			nonzeroFreq = (b >> 1) != 0
+		} else {
+			nonzeroFreq = (b & 0x7e) != 0
+			for c < n {
+				b = s[c]
+				c++
+				if b != 0 {
+					nonzeroFreq = true
+				}
+				if b < 0x80 {
+					break
+				}
+			}
+		}
+		if nonzeroFreq {
+			for c < n {
+				b = s[c]
+				c++
+				if b < 0x80 {
+					break
+				}
+			}
+		}
+		if hasLocs && lc < ln {
+			var numLocsBytes uint64
+			var shift uint
+			for lc < ln {
+				lb := ls[lc]
+				lc++
+				if lb < 0x80 {
+					if shift >= 63 && (shift > 63 || lb > 1) {
+						r.C = c
+						locR.C = lc
+						return fmt.Errorf("memUvarintReader overflow")
+					}
+					numLocsBytes |= uint64(lb) << shift
+					break
+				}
+				numLocsBytes |= uint64(lb&0x7f) << shift
+				shift += 7
+			}
+			lc += int(numLocsBytes)
+		}
+		count--
+	}
+	r.C = c
+	locR.C = lc
+	return nil
 }
 
 // SkipBytes skips a count number of bytes.

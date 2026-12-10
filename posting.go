@@ -219,13 +219,12 @@ func (p *PostingsList) iterator(includeFreq, includeNorm, includeLocs bool,
 		rv.incrementBytesRead(rv.locReader.getBytesRead())
 	}
 
-	rv.all = p.postings.Iterator()
 	if p.except != nil {
 		rv.ActualBM = roaring.AndNot(p.postings, p.except)
 		rv.Actual = rv.ActualBM.Iterator()
 	} else {
 		rv.ActualBM = p.postings
-		rv.Actual = rv.all // Optimize to use same iterator for all & Actual.
+		rv.Actual = p.postings.Iterator()
 	}
 
 	return rv
@@ -328,11 +327,14 @@ func (rv *PostingsList) init1Hit(fstVal uint64) error {
 // PostingsIterator provides a way to iterate through the postings list
 type PostingsIterator struct {
 	postings *PostingsList
-	all      roaring.IntPeekable
 	Actual   roaring.IntPeekable
 	ActualBM *roaring.Bitmap
 
 	currChunk      uint32
+	payloadLoaded  bool
+	payloadRank    uint64
+	pendingDoc     uint64
+	pendingPayload bool
 	freqNormReader *chunkedIntDecoder
 	locReader      *chunkedIntDecoder
 
@@ -434,26 +436,6 @@ func (i *PostingsIterator) readFreqNormHasLocs() (uint64, uint64, bool, error) {
 	return freq, normBits, hasLocs, nil
 }
 
-func (i *PostingsIterator) skipFreqNormReadHasLocs() (bool, error) {
-	if i.normBits1Hit != 0 {
-		return false, nil
-	}
-
-	freqHasLocs, err := i.freqNormReader.readUvarint()
-	if err != nil {
-		return false, fmt.Errorf("error reading freqHasLocs: %v", err)
-	}
-
-	freq, hasLocs := decodeFreqHasLocs(freqHasLocs)
-	if freq == 0 {
-		return hasLocs, nil
-	}
-
-	i.freqNormReader.SkipUvarint() // Skip normBits.
-
-	return hasLocs, nil // See decodeFreqHasLocs() / hasLocs.
-}
-
 func encodeFreqHasLocs(freq uint64, hasLocs bool) uint64 {
 	rv := freq << 1
 	if hasLocs {
@@ -532,13 +514,92 @@ func (i *PostingsIterator) Advance(docNum uint64) (segment.Posting, error) {
 	return i.nextAtOrAfter(docNum)
 }
 
+// NextDocNum advances to the next docNum without loading or decoding freq/norm/loc
+// payloads. Call DecodeCurrent if the caller needs the full Posting for this docNum.
+func (i *PostingsIterator) NextDocNum() (uint64, bool, error) {
+	return i.nextDocNumOnly(0)
+}
+
+// AdvanceDocNum advances to the first docNum >= docNum without loading or decoding
+// freq/norm/loc payloads. Call DecodeCurrent if the caller needs the full Posting.
+func (i *PostingsIterator) AdvanceDocNum(docNum uint64) (uint64, bool, error) {
+	return i.nextDocNumOnly(docNum)
+}
+
+func (i *PostingsIterator) nextDocNumOnly(atOrAfter uint64) (uint64, bool, error) {
+	if i.normBits1Hit != 0 {
+		if i.docNum1Hit == DocNum1HitFinished {
+			i.pendingPayload = false
+			return 0, false, nil
+		}
+		if i.docNum1Hit < atOrAfter {
+			i.docNum1Hit = DocNum1HitFinished
+			i.pendingPayload = false
+			return 0, false, nil
+		}
+		docNum := i.docNum1Hit
+		i.docNum1Hit = DocNum1HitFinished
+		i.pendingDoc = docNum
+		i.pendingPayload = true
+		return docNum, true, nil
+	}
+
+	if i.Actual == nil || !i.Actual.HasNext() {
+		i.pendingPayload = false
+		return 0, false, nil
+	}
+	if i.postings == nil || i.postings == emptyPostingsList {
+		i.pendingPayload = false
+		return 0, false, nil
+	}
+	if atOrAfter > math.MaxUint32 {
+		i.Actual = nil
+		i.pendingPayload = false
+		return 0, false, nil
+	}
+	if atOrAfter > 0 {
+		i.Actual.AdvanceIfNeeded(uint32(atOrAfter))
+		if !i.Actual.HasNext() {
+			i.pendingPayload = false
+			return 0, false, nil
+		}
+	}
+	docNum := uint64(i.Actual.Next())
+	i.pendingDoc = docNum
+	i.pendingPayload = true
+	return docNum, true, nil
+}
+
+// DecodeCurrent materializes the Posting for the docNum returned by the most
+// recent NextDocNum or AdvanceDocNum call.
+func (i *PostingsIterator) DecodeCurrent() (segment.Posting, error) {
+	if !i.pendingPayload {
+		return nil, nil
+	}
+	docNum := i.pendingDoc
+	i.pendingPayload = false
+
+	if i.normBits1Hit != 0 {
+		return i.decodePosting(docNum)
+	}
+	if i.includeFreqNorm {
+		if err := i.syncPayloadTo(uint32(docNum), false); err != nil {
+			return nil, err
+		}
+	}
+	return i.decodePosting(docNum)
+}
+
 // Next returns the next posting on the postings list, or nil at the end
 func (i *PostingsIterator) nextAtOrAfter(atOrAfter uint64) (segment.Posting, error) {
 	docNum, exists, err := i.nextDocNumAtOrAfter(atOrAfter)
 	if err != nil || !exists {
 		return nil, err
 	}
+	return i.decodePosting(docNum)
+}
 
+func (i *PostingsIterator) decodePosting(docNum uint64) (segment.Posting, error) {
 	i.next = Posting{} // clear the struct
 	rv := &i.next
 	rv.docNum = docNum
@@ -549,6 +610,7 @@ func (i *PostingsIterator) nextAtOrAfter(atOrAfter uint64) (segment.Posting, err
 
 	var normBits uint64
 	var hasLocs bool
+	var err error
 
 	rv.freq, normBits, hasLocs, err = i.readFreqNormHasLocs()
 	if err != nil {
@@ -602,9 +664,12 @@ func (i *PostingsIterator) nextAtOrAfter(atOrAfter uint64) (segment.Posting, err
 	return rv, nil
 }
 
-// nextDocNum returns the next docNum on the postings list, and also
+// nextDocNumAtOrAfter returns the next docNum on the postings list, and also
 // sets up the currChunk / loc related fields of the iterator.
 func (i *PostingsIterator) nextDocNumAtOrAfter(atOrAfter uint64) (uint64, bool, error) {
+	wasPending := i.pendingPayload
+	i.pendingPayload = false
+
 	if i.normBits1Hit != 0 {
 		if i.docNum1Hit == DocNum1HitFinished {
 			return 0, false, nil
@@ -628,69 +693,82 @@ func (i *PostingsIterator) nextDocNumAtOrAfter(atOrAfter uint64) (uint64, bool, 
 		return 0, false, nil
 	}
 
-	if i.postings.postings == i.ActualBM {
-		return i.nextDocNumAtOrAfterClean(atOrAfter)
-	}
-
-	if i.postings.chunkSize == 0 {
-		return 0, false, ErrChunkSizeZero
-	}
-
-	i.Actual.AdvanceIfNeeded(uint32(atOrAfter))
-
-	if !i.Actual.HasNext() || !i.all.HasNext() {
-		// couldn't find anything
+	if atOrAfter > math.MaxUint32 {
+		i.Actual = nil
 		return 0, false, nil
 	}
-
+	if atOrAfter > 0 {
+		i.Actual.AdvanceIfNeeded(uint32(atOrAfter))
+		if !i.Actual.HasNext() {
+			return 0, false, nil
+		}
+	}
 	n := i.Actual.Next()
-	allN := i.all.Next()
-	nChunk := n / uint32(i.postings.chunkSize)
 
-	// when allN becomes >= to here, then allN is in the same chunk as nChunk.
-	allNReachesNChunk := nChunk * uint32(i.postings.chunkSize)
-
-	// Earlier chunks have their own payload decoders. Seek the full bitmap
-	// to the first posting whose payload we may still need to consume.
-	seek := allNReachesNChunk
 	if !i.includeFreqNorm {
-		seek = n
-	}
-	if allN < seek {
-		i.all.AdvanceIfNeeded(seek)
-		if !i.all.HasNext() {
-			return 0, false, nil
-		}
-		allN = i.all.Next()
+		return uint64(n), true, nil
 	}
 
-	// n is the next actual hit (excluding some postings), and
-	// allN is the next hit in the full postings, and
-	// if they don't match, move 'all' forwards until they do
-	for allN != n {
-		// we've reached same chunk, so move the freq/norm/loc decoders forward
-		if i.includeFreqNorm && allN >= allNReachesNChunk {
-			err := i.currChunkNext(nChunk)
-			if err != nil {
-				return 0, false, err
-			}
-		}
-
-		if !i.all.HasNext() {
-			return 0, false, nil
-		}
-
-		allN = i.all.Next()
-	}
-
-	if i.includeFreqNorm && (i.currChunk != nChunk || i.freqNormReader.isNil()) {
-		err := i.loadChunk(int(nChunk))
-		if err != nil {
-			return 0, false, fmt.Errorf("error loading chunk: %v", err)
-		}
+	cleanSequential := !wasPending && atOrAfter == 0 && i.postings.postings == i.ActualBM
+	if err := i.syncPayloadTo(n, cleanSequential); err != nil {
+		return 0, false, err
 	}
 
 	return uint64(n), true, nil
+}
+
+// syncPayloadTo positions freqNormReader (and locReader when includeLocs) at docNum n
+// and advances payloadRank to bm.Rank(n) so the caller can immediately read n's payload.
+func (i *PostingsIterator) syncPayloadTo(n uint32, cleanSequential bool) error {
+	if i.postings.chunkSize == 0 {
+		return ErrChunkSizeZero
+	}
+	chunkSize := uint32(i.postings.chunkSize)
+	nChunk := n / chunkSize
+
+	if i.payloadLoaded && i.currChunk == nChunk {
+		if cleanSequential {
+			i.payloadRank++
+			return nil
+		}
+		targetRank := i.postings.postings.Rank(n)
+		skip := targetRank - 1 - i.payloadRank
+		if skip > 0 {
+			if err := i.skipChunkPostings(skip); err != nil {
+				return err
+			}
+		}
+		i.payloadRank = targetRank
+		return nil
+	}
+
+	if err := i.loadChunk(int(nChunk)); err != nil {
+		return fmt.Errorf("error loading chunk: %v", err)
+	}
+	i.payloadLoaded = true
+
+	chunkStart := nChunk * chunkSize
+	var chunkStartRank uint64
+	if chunkStart > 0 {
+		chunkStartRank = i.postings.postings.Rank(chunkStart - 1)
+	}
+	targetRank := i.postings.postings.Rank(n)
+	skip := targetRank - 1 - chunkStartRank
+	if skip > 0 {
+		if err := i.skipChunkPostings(skip); err != nil {
+			return err
+		}
+	}
+	i.payloadRank = targetRank
+	return nil
+}
+
+func (i *PostingsIterator) skipChunkPostings(skip uint64) error {
+	if i.includeLocs {
+		return i.freqNormReader.r.skipFreqNormAndLocs(i.locReader.r, skip)
+	}
+	i.freqNormReader.r.skipFreqNorm(skip)
+	return nil
 }
 
 var freqHasLocs1Hit = encodeFreqHasLocs(1, false)
@@ -745,102 +823,6 @@ func (i *PostingsIterator) nextBytes() (
 	return docNum, freq, normBits, bytesFreqNorm, bytesLoc, nil
 }
 
-// optimization when the postings list is "clean" (e.g., no updates &
-// no deletions) where the all bitmap is the same as the actual bitmap
-func (i *PostingsIterator) nextDocNumAtOrAfterClean(
-	atOrAfter uint64) (uint64, bool, error) {
-	if !i.includeFreqNorm {
-		i.Actual.AdvanceIfNeeded(uint32(atOrAfter))
-
-		if !i.Actual.HasNext() {
-			return 0, false, nil // couldn't find anything
-		}
-
-		return uint64(i.Actual.Next()), true, nil
-	}
-
-	if i.postings != nil && i.postings.chunkSize == 0 {
-		return 0, false, ErrChunkSizeZero
-	}
-
-	// freq-norm's needed, so maintain freq-norm chunk reader
-	sameChunkNexts := 0 // # of times we called Next() in the same chunk
-	n := i.Actual.Next()
-	chunkSize := uint32(i.postings.chunkSize)
-	if atOrAfter >= uint64(n)+uint64(chunkSize) && atOrAfter <= math.MaxUint32 {
-		// Earlier chunks have independent payload streams. Count skipped
-		// postings only within the chunk that can contain the target.
-		chunkStart := uint32(atOrAfter) / chunkSize * chunkSize
-		i.Actual.AdvanceIfNeeded(chunkStart)
-		if !i.Actual.HasNext() {
-			return 0, false, nil
-		}
-		n = i.Actual.Next()
-	}
-	nChunk := n / chunkSize
-
-	for uint64(n) < atOrAfter && i.Actual.HasNext() {
-		n = i.Actual.Next()
-
-		nChunkPrev := nChunk
-		nChunk = n / chunkSize
-
-		if nChunk != nChunkPrev {
-			sameChunkNexts = 0
-		} else {
-			sameChunkNexts += 1
-		}
-	}
-
-	if uint64(n) < atOrAfter {
-		// couldn't find anything
-		return 0, false, nil
-	}
-
-	for j := 0; j < sameChunkNexts; j++ {
-		err := i.currChunkNext(nChunk)
-		if err != nil {
-			return 0, false, fmt.Errorf("error optimized currChunkNext: %v", err)
-		}
-	}
-
-	if i.currChunk != nChunk || i.freqNormReader.isNil() {
-		err := i.loadChunk(int(nChunk))
-		if err != nil {
-			return 0, false, fmt.Errorf("error loading chunk: %v", err)
-		}
-	}
-
-	return uint64(n), true, nil
-}
-
-func (i *PostingsIterator) currChunkNext(nChunk uint32) error {
-	if i.currChunk != nChunk || i.freqNormReader.isNil() {
-		err := i.loadChunk(int(nChunk))
-		if err != nil {
-			return fmt.Errorf("error loading chunk: %v", err)
-		}
-	}
-
-	// read off freq/offsets even though we don't care about them
-	hasLocs, err := i.skipFreqNormReadHasLocs()
-	if err != nil {
-		return err
-	}
-
-	if i.includeLocs && hasLocs {
-		numLocsBytes, err := i.locReader.readUvarint()
-		if err != nil {
-			return fmt.Errorf("error reading location numLocsBytes: %v", err)
-		}
-
-		// skip over all the location bytes
-		i.locReader.SkipBytes(int(numLocsBytes))
-	}
-
-	return nil
-}
-
 // DocNum1Hit returns the docNum and true if this is "1-hit" optimized
 // and the docNum is available.
 func (p *PostingsIterator) DocNum1Hit() (uint64, bool) {
@@ -861,6 +843,8 @@ func (p *PostingsIterator) ActualBitmap() *roaring.Bitmap {
 func (p *PostingsIterator) ReplaceActual(abm *roaring.Bitmap) {
 	p.ActualBM = abm
 	p.Actual = abm.Iterator()
+	p.payloadLoaded = false
+	p.pendingPayload = false
 }
 
 // PostingsIteratorFromBitmap constructs a PostingsIterator given an

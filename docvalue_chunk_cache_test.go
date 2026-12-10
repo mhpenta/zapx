@@ -58,7 +58,7 @@ func TestDocValueChunkCache(t *testing.T) {
 		t.Fatal("oversized chunk should use the reader's buffer")
 	}
 
-	for n := range 512 {
+	for n := range docValueCacheSlots * 2 {
 		get(a, 10, uint64(n), "value")
 	}
 	if size := c.size(a); size > docValueCacheSlots*len("value") {
@@ -89,19 +89,21 @@ func TestDocValueChunkCacheCollisions(t *testing.T) {
 	for i := range cached {
 		cached[i] = get(chunks[i])
 	}
-	for i := range cached {
-		if get(chunks[i]) != cached[i] {
-			t.Fatalf("premature eviction of chunk %d", chunks[i])
-		}
+	// Touch chunk 0 again so clock eviction gives it a second chance over cold entries.
+	if get(chunks[0]) != cached[0] {
+		t.Fatal("premature eviction of hot chunk 0")
 	}
 	get(chunks[len(cached)])
-	for i := 1; i < len(cached); i++ {
+	if get(chunks[0]) != cached[0] {
+		t.Fatal("clock eviction evicted hot chunk 0")
+	}
+	for i := 2; i < len(cached); i++ {
 		if get(chunks[i]) != cached[i] {
-			t.Fatalf("evicted a newer chunk %d", chunks[i])
+			t.Fatalf("evicted unexpected chunk %d", chunks[i])
 		}
 	}
-	if get(chunks[0]) == cached[0] {
-		t.Fatal("oldest chunk should have been evicted")
+	if get(chunks[1]) == cached[1] {
+		t.Fatal("oldest unreferenced chunk 1 should have been evicted")
 	}
 }
 
@@ -193,11 +195,12 @@ func TestDocValueChunkCacheScan(t *testing.T) {
 		t.Fatal("second visit should promote to a reader-owned buffer")
 	}
 	private := &r.uncompressed[0]
+	r.coldFills = maxColdCacheFillsPerReader
 	r.curChunkNum++
 	r.uncompressed = r.uncompressed[:0]
 	r.curChunkData = snappy.Encode(nil, []byte("six\xfften\xff"))
 	visit(0, "six")
 	if r.sharedChunk != nil || &r.uncompressed[0] != private {
-		t.Fatal("scan should reuse its private buffer on the next chunk")
+		t.Fatal("cold scan past fill cap should reuse its private buffer on the next chunk")
 	}
 }

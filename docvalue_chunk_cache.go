@@ -16,6 +16,7 @@ package zap
 
 import (
 	"hash/maphash"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"weak"
@@ -23,11 +24,13 @@ import (
 	"github.com/golang/snappy"
 )
 
-// Each slot holds at most one immutable chunk. The cache can retain up to
-// 16 MiB of decoded data across all indexes, independent of segment count.
+// Each slot holds at most one immutable decoded chunk and its parsed header.
+// The cache retains up to 1024 chunks (~160 MiB worst case) across all indexes,
+// independent of segment count, and releases entries when segments close.
 const (
 	maxCachedDocValueBytes = 128 << 10
-	docValueCacheSlots     = 128
+	maxCachedDocValueEntry = 160 << 10
+	docValueCacheSlots     = 1024
 	docValueCacheWays      = 8
 )
 
@@ -40,8 +43,11 @@ type docValueChunkKey struct {
 }
 
 type decodedDocValueChunk struct {
-	key  docValueChunkKey
-	data []byte
+	key       docValueChunkKey
+	header    []MetaData
+	data      []byte
+	bytesRead uint64
+	used      atomic.Bool
 }
 
 type docValueChunkCache struct {
@@ -53,53 +59,104 @@ type docValueChunkCache struct {
 type docValueChunkSet struct {
 	slots [docValueCacheWays]atomic.Pointer[decodedDocValueChunk]
 	mu    sync.Mutex
-	next  int // next slot to replace when the set is full
+	next  int // clock hand for second-chance eviction
 }
 
-func (s *docValueChunkSet) lookup(key docValueChunkKey) []byte {
+func (s *docValueChunkSet) lookup(key docValueChunkKey) *decodedDocValueChunk {
 	for i := range s.slots {
 		if entry := s.slots[i].Load(); entry != nil && entry.key == key {
-			return entry.data
+			if !entry.used.Load() {
+				entry.used.Store(true)
+			}
+			return entry
 		}
 	}
 	return nil
 }
 
-// get returns an immutable decoded chunk, or nil when the reader should use
-// its private buffer. With fillOnMiss disabled, only already-cached chunks are returned.
-func (c *docValueChunkCache) get(sb *SegmentBase, field, chunk uint64, src []byte, fillOnMiss bool) ([]byte, error) {
+func (c *docValueChunkCache) setFor(key docValueChunkKey) *docValueChunkSet {
+	return &c.sets[maphash.Comparable(c.seed, key)%uint64(len(c.sets))]
+}
+
+func (c *docValueChunkCache) lookup(sb *SegmentBase, field, chunk uint64) *decodedDocValueChunk {
 	key := docValueChunkKey{weak.Make(sb), field, chunk}
-	set := &c.sets[maphash.Comparable(c.seed, key)%uint64(len(c.sets))]
-	if data := set.lookup(key); data != nil || !fillOnMiss {
-		return data, nil
-	}
+	return c.setFor(key).lookup(key)
+}
 
-	n, err := snappy.DecodedLen(src)
-	if err != nil || n == 0 || n > maxCachedDocValueBytes {
-		return nil, err
-	}
-
-	// Decode outside the lock so independent misses in this set can proceed
-	// concurrently. If a peer published the same chunk, use its entry.
-	data, err := snappy.Decode(nil, src)
-	if err != nil {
-		return nil, err
-	}
+func (c *docValueChunkCache) store(set *docValueChunkSet, key docValueChunkKey, header []MetaData, data []byte, bytesRead uint64) *decodedDocValueChunk {
 	set.mu.Lock()
 	defer set.mu.Unlock()
-	if data := set.lookup(key); data != nil {
-		return data, nil
+	if existing := set.lookup(key); existing != nil {
+		return existing
 	}
-	slot := set.next
+	slot := -1
 	for i := range set.slots {
 		if set.slots[i].Load() == nil {
 			slot = i
 			break
 		}
 	}
-	set.slots[slot].Store(&decodedDocValueChunk{key: key, data: data})
-	set.next = (slot + 1) % len(set.slots)
-	return data, nil
+	if slot < 0 {
+		for range len(set.slots) * 2 {
+			idx := set.next
+			set.next = (idx + 1) % len(set.slots)
+			entry := set.slots[idx].Load()
+			if entry == nil || !entry.used.Swap(false) {
+				slot = idx
+				break
+			}
+		}
+		if slot < 0 {
+			slot = set.next
+			set.next = (slot + 1) % len(set.slots)
+		}
+	} else {
+		set.next = (slot + 1) % len(set.slots)
+	}
+	var clonedHeader []MetaData
+	if len(header) > 0 {
+		clonedHeader = slices.Clone(header)
+	}
+	entry := &decodedDocValueChunk{
+		key:       key,
+		header:    clonedHeader,
+		data:      data,
+		bytesRead: bytesRead,
+	}
+	set.slots[slot].Store(entry)
+	return entry
+}
+
+// get returns an immutable decoded chunk, or nil when the reader should use
+// its private buffer. With fillOnMiss disabled, only already-cached chunks are returned.
+func (c *docValueChunkCache) get(sb *SegmentBase, field, chunk uint64, src []byte, fillOnMiss bool) ([]byte, error) {
+	entry, _, err := c.getChunk(sb, field, chunk, nil, src, 0, fillOnMiss)
+	if err != nil || entry == nil {
+		return nil, err
+	}
+	return entry.data, nil
+}
+
+func (c *docValueChunkCache) getChunk(sb *SegmentBase, field, chunk uint64, header []MetaData, src []byte, bytesRead uint64, fillOnMiss bool) (*decodedDocValueChunk, bool, error) {
+	key := docValueChunkKey{weak.Make(sb), field, chunk}
+	set := c.setFor(key)
+	if entry := set.lookup(key); entry != nil || !fillOnMiss {
+		return entry, false, nil
+	}
+
+	n, err := snappy.DecodedLen(src)
+	headerBytes := len(header) * reflectStaticSizeMetaData
+	if err != nil || n == 0 || n > maxCachedDocValueBytes || n+headerBytes > maxCachedDocValueEntry {
+		return nil, false, err
+	}
+
+	// Decode outside the lock so independent misses in this set can proceed
+	// concurrently. If a peer published the same chunk, use its entry.
+	data, err := snappy.Decode(nil, src)
+	if err != nil {
+		return nil, false, err
+	}
+	return c.store(set, key, header, data, bytesRead), true, nil
 }
 
 func (c *docValueChunkCache) release(sb *SegmentBase) {
@@ -122,7 +179,7 @@ func (c *docValueChunkCache) size(sb *SegmentBase) int {
 		set := &c.sets[j]
 		for i := range set.slots {
 			if entry := set.slots[i].Load(); entry != nil && entry.key.segment == owner {
-				size += len(entry.data)
+				size += len(entry.data) + len(entry.header)*reflectStaticSizeMetaData
 			}
 		}
 	}

@@ -67,12 +67,32 @@ func TestSparseDocValueCopies(t *testing.T) {
 	if r.sharedChunk == nil || &first[0] == &second[0] {
 		t.Fatal("sparse rereads should have independent document copies")
 	}
-	// After a reread, a cold chunk starts a private buffer instead of
-	// populating the shared cache with each chunk in a long scan.
-	cachedBytes := decodedDocValues.size(s)
+	// A second chunk in a multi-chunk query also populates the cache (including its parsed header)
+	// until the reader reaches its cold-fill cap.
 	visit(2, 0)
+	if r.sharedChunk == nil || r.sharedHeader == nil {
+		t.Fatal("second chunk should populate shared chunk and header cache")
+	}
+	// Reloading chunk 2 on a fresh reader hits the cached header and data directly in loadDvChunk
+	// while preserving BytesRead accounting.
+	fresh := template.cloneInto(nil)
+	if err := fresh.loadDvChunk(2, s); err != nil {
+		t.Fatal(err)
+	}
+	if fresh.sharedChunk == nil || fresh.sharedHeader == nil || fresh.getBytesRead() == 0 {
+		t.Fatal("warm loadDvChunk should serve cached header and data with bytesRead")
+	}
+	// Once a reader reaches the cold-fill cap, subsequent cold chunks use a private buffer
+	// without populating the shared cache, while warm chunks still hit the cache.
+	r.coldFills = maxColdCacheFillsPerReader
+	cachedBytes := decodedDocValues.size(s)
+	visit(3, 0)
 	if r.sharedChunk != nil || len(r.uncompressed) == 0 || decodedDocValues.size(s) != cachedBytes {
-		t.Fatal("cold scan should switch to a reusable buffer")
+		t.Fatal("cold scan past cap should switch to a reusable buffer")
+	}
+	visit(2, 0)
+	if r.sharedChunk == nil || r.sharedHeader == nil {
+		t.Fatal("warm chunk should still hit cache even after private buffer allocation")
 	}
 	r = template.cloneInto(nil)
 	for i := 0; i < 40; i++ {
@@ -102,9 +122,10 @@ func TestSparseDocValueCopies(t *testing.T) {
 		t.Fatal("a scan should promote without modifying earlier visitor slices")
 	}
 	private := &r.uncompressed[0]
+	r.coldFills = maxColdCacheFillsPerReader
 	visit(2, 0)
 	if r.sharedChunk != nil || &r.uncompressed[0] != private {
-		t.Fatal("a scan should reuse the private buffer for subsequent chunks")
+		t.Fatal("a cold scan past cap should reuse the private buffer for subsequent chunks")
 	}
 }
 

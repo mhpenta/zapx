@@ -27,9 +27,12 @@ import (
 	"github.com/golang/snappy"
 )
 
-// Charge at least this much for each reread so a long scan switches to a
-// reusable buffer even when its values are tiny.
-const minSharedDocCopyCost = maxCachedDocValueBytes / 32
+// Charge at least this much for each reread so a long scan within a chunk
+// switches to a reusable private buffer even when its values are tiny.
+const (
+	minSharedDocCopyCost       = maxCachedDocValueBytes / 32
+	maxColdCacheFillsPerReader = 64
+)
 
 var reflectStaticSizedocValueReader int
 
@@ -71,16 +74,19 @@ func (d *docVisitState) ResetBytesRead(val uint64) {
 }
 
 type docValueReader struct {
-	field          string
-	indexOptions   index.FieldIndexingOptions
-	curChunkNum    uint64
-	chunkOffsets   []uint64
-	dvDataLoc      uint64
-	curChunkHeader []MetaData // Only populated when chunking is enabled
-	curChunkData   []byte     // compressed data cache
-	uncompressed   []byte     // temp buf for snappy decompression
-	sharedChunk    []byte     // immutable decoded data for the current chunk
-	sharedCopyCost int        // accumulated cost of repeated visits to shared chunks
+	field             string
+	indexOptions      index.FieldIndexingOptions
+	curChunkNum       uint64
+	chunkOffsets      []uint64
+	dvDataLoc         uint64
+	curChunkHeader    []MetaData // Only populated when chunking is enabled
+	sharedHeader      []MetaData // immutable cached header for the current chunk
+	curChunkData      []byte     // compressed data cache
+	curChunkBytesRead uint64     // bytes read for the current uncached chunk
+	uncompressed      []byte     // temp buf for snappy decompression
+	sharedChunk       []byte     // immutable decoded data for the current chunk
+	chunkCopyCost     int        // accumulated copy cost within the current shared chunk
+	coldFills         int        // cold cache fills performed by this reader
 
 	bytesRead uint64
 }
@@ -104,9 +110,12 @@ func (di *docValueReader) cloneInto(rv *docValueReader) *docValueReader {
 	rv.chunkOffsets = di.chunkOffsets // immutable, so it's sharable
 	rv.dvDataLoc = di.dvDataLoc
 	rv.curChunkHeader = rv.curChunkHeader[:0]
+	rv.sharedHeader = nil
 	rv.curChunkData = nil
+	rv.curChunkBytesRead = 0
 	rv.sharedChunk = nil
-	rv.sharedCopyCost = 0
+	rv.chunkCopyCost = 0
+	rv.coldFills = 0
 	rv.uncompressed = rv.uncompressed[:0]
 
 	return rv
@@ -173,7 +182,14 @@ func (d *docValueReader) incrementBytesRead(val uint64) {
 }
 
 func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error {
+	return di.loadDvChunkWithCache(chunkNumber, s, true)
+}
+
+func (di *docValueReader) loadDvChunkWithCache(chunkNumber uint64, s *SegmentBase, useCache bool) error {
 	di.sharedChunk = nil
+	di.sharedHeader = nil
+	di.chunkCopyCost = 0
+	di.curChunkBytesRead = 0
 	// advance to the chunk where the docValues
 	// reside for the given docNum
 	destChunkDataLoc, curChunkEnd := di.dvDataLoc, di.dvDataLoc
@@ -184,6 +200,18 @@ func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error 
 		di.curChunkNum = chunkNumber
 		di.uncompressed = di.uncompressed[:0]
 		return nil
+	}
+
+	if useCache && !di.indexOptions.SkipDVChunking() && !di.indexOptions.SkipDVCompression() && s.fileReader.processor == nil {
+		if entry := decodedDocValues.lookup(s, di.dvDataLoc, chunkNumber); entry != nil && entry.header != nil {
+			di.sharedHeader = entry.header
+			di.sharedChunk = entry.data
+			di.curChunkData = nil
+			di.curChunkNum = chunkNumber
+			di.uncompressed = di.uncompressed[:0]
+			di.incrementBytesRead(entry.bytesRead)
+			return nil
+		}
 	}
 
 	destChunkDataLoc += start
@@ -207,7 +235,7 @@ func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error 
 		return fmt.Errorf("failed to read the chunk")
 	}
 	chunkMetaLoc := destChunkDataLoc + uint64(read)
-	di.incrementBytesRead(uint64(read))
+	chunkBytes := uint64(read)
 	offset := uint64(0)
 	if cap(di.curChunkHeader) < int(numDocs) {
 		di.curChunkHeader = make([]MetaData, int(numDocs))
@@ -223,7 +251,9 @@ func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error 
 
 	compressedDataLoc := chunkMetaLoc + offset
 	dataLength := curChunkEnd - compressedDataLoc
-	di.incrementBytesRead(uint64(dataLength + offset))
+	chunkBytes += uint64(dataLength + offset)
+	di.incrementBytesRead(chunkBytes)
+	di.curChunkBytesRead = chunkBytes
 	di.curChunkData, err = s.fileReader.process(s.mem[compressedDataLoc : compressedDataLoc+dataLength])
 	if err != nil {
 		return err
@@ -235,7 +265,7 @@ func (di *docValueReader) loadDvChunk(chunkNumber uint64, s *SegmentBase) error 
 
 func (di *docValueReader) iterateAllDocValues(s *SegmentBase, visitor docNumTermsVisitor) error {
 	for i := 0; i < len(di.chunkOffsets); i++ {
-		err := di.loadDvChunk(uint64(i), s)
+		err := di.loadDvChunkWithCache(uint64(i), s, false)
 		if err != nil {
 			return err
 		}
@@ -298,10 +328,10 @@ func (di *docValueReader) visitDocValues(sb *SegmentBase, docNum uint64,
 	}
 
 	// Sparse rereads copy only the document. Once their cumulative cost
-	// reaches a whole chunk, switch to a reusable private buffer.
+	// within this chunk reaches a whole chunk, switch to a reusable buffer.
 	if di.sharedChunk != nil {
-		di.sharedCopyCost += max(int(end-start), minSharedDocCopyCost)
-		if di.sharedCopyCost >= len(di.sharedChunk) {
+		di.chunkCopyCost += max(int(end-start), minSharedDocCopyCost)
+		if di.chunkCopyCost >= len(di.sharedChunk) {
 			di.uncompressed = append(di.uncompressed[:0], di.sharedChunk...)
 			di.sharedChunk = nil
 		}
@@ -311,14 +341,23 @@ func (di *docValueReader) visitDocValues(sb *SegmentBase, docNum uint64,
 			di.uncompressed = di.curChunkData
 		} else {
 			var err error
-			// Once the reader owns a chunk buffer, reuse it across subsequent chunks.
-			if cap(di.uncompressed) == 0 && !di.indexOptions.SkipDVChunking() && sb.fileReader.processor == nil {
-				// After a reread, use a warm chunk if available. Decode a
-				// cold one privately so a scan can reuse the same allocation.
-				di.sharedChunk, err = decodedDocValues.get(sb, di.dvDataLoc, di.curChunkNum,
-					di.curChunkData, di.sharedCopyCost == 0)
+			if !di.indexOptions.SkipDVChunking() && sb.fileReader.processor == nil {
+				fillOnMiss := di.coldFills < maxColdCacheFillsPerReader
+				var entry *decodedDocValueChunk
+				var filled bool
+				entry, filled, err = decodedDocValues.getChunk(sb, di.dvDataLoc, di.curChunkNum,
+					di.curChunkHeader, di.curChunkData, di.curChunkBytesRead, fillOnMiss)
 				if err != nil {
 					return err
+				}
+				if filled {
+					di.coldFills++
+				}
+				if entry != nil {
+					di.sharedChunk = entry.data
+					if entry.header != nil {
+						di.sharedHeader = entry.header
+					}
 				}
 			}
 			if di.sharedChunk == nil {
@@ -351,11 +390,15 @@ func (di *docValueReader) visitDocValues(sb *SegmentBase, docNum uint64,
 }
 
 func (di *docValueReader) getDocValueLocs(docNum uint64) (uint64, uint64) {
-	i := sort.Search(len(di.curChunkHeader), func(i int) bool {
-		return di.curChunkHeader[i].DocNum >= docNum
+	header := di.sharedHeader
+	if header == nil {
+		header = di.curChunkHeader
+	}
+	i := sort.Search(len(header), func(i int) bool {
+		return header[i].DocNum >= docNum
 	})
-	if i < len(di.curChunkHeader) && di.curChunkHeader[i].DocNum == docNum {
-		return ReadDocValueBoundary(i, di.curChunkHeader)
+	if i < len(header) && header[i].DocNum == docNum {
+		return ReadDocValueBoundary(i, header)
 	}
 	return math.MaxUint64, math.MaxUint64
 }
